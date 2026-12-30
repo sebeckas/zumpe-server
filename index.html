@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="lt">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Zumpės tvenkinys</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1b2a; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+    .hud { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; z-index: 10; pointer-events: none; }
+    .pill { pointer-events: auto; background: rgba(15, 23, 42, .78); border: 1px solid rgba(255,255,255,.16); backdrop-filter: blur(8px); padding: 8px 12px; border-radius: 999px; font-size: 13px; display: flex; gap: 8px; align-items: center; }
+    button { pointer-events: auto; background: #0284c7; color: #fff; border: 0; border-radius: 999px; padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button.secondary { background: rgba(30, 41, 59, .9); border: 1px solid rgba(255,255,255,.2); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; }
+    .dot.live { background: #22c55e; }
+    .controls { position: fixed; bottom: 16px; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: flex-end; z-index: 10; pointer-events: none; }
+    .pad { pointer-events: auto; display: grid; grid-template-columns: repeat(3, 52px); gap: 6px; }
+    .pad button, .actions button { width: 52px; height: 52px; border-radius: 16px; padding: 0; font-size: 18px; }
+    .actions { pointer-events: auto; display: flex; flex-direction: column; gap: 8px; }
+    .actions button { width: auto; padding: 0 16px; height: 48px; }
+    .toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); background: rgba(2, 132, 199, .95); color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; z-index: 20; display: none; white-space: nowrap; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, .72); display: none; align-items: center; justify-content: center; z-index: 30; padding: 16px; }
+    .modal { width: 100%; max-width: 380px; background: #0f172a; border: 1px solid rgba(255,255,255,.16); border-radius: 18px; padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+    .modal label { font-size: 12px; color: #94a3b8; }
+    .modal input { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.2); background: #1e293b; color: #fff; font-size: 14px; }
+    .modal-row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill">
+      <span id="statusDot" class="dot"></span>
+      <strong id="statusText">Offline</strong>
+      <span id="roomLabel">ZUMPE</span>
+    </div>
+    <div class="pill">Taškai: <strong id="scoreText">0</strong></div>
+    <button id="roomBtn" class="secondary">Kambarys</button>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <canvas id="gameCanvas"></canvas>
+
+  <div class="controls">
+    <div class="pad">
+      <div></div><button data-move="0,-1">▲</button><div></div>
+      <button data-move="-1,0">◀</button><button data-move="0,1">▼</button><button data-move="1,0">▶</button>
+    </div>
+    <div class="actions">
+      <button id="drillBtn">Gręžti</button>
+      <button id="fishBtn">Žvejoti</button>
+    </div>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <h3 style="margin:0 0 4px">Kambarys</h3>
+      <label>Slapyvardis</label>
+      <input id="nickInput" maxlength="16" value="Žvejys" />
+      <label>Kambario kodas</label>
+      <input id="roomInput" maxlength="12" value="ZUMPE" />
+      <label>Serverio URL</label>
+      <input id="serverInput" value="https://zumpe-server.onrender.com" />
+      <div class="modal-row">
+        <button id="closeModalBtn" class="secondary">Uždaryti</button>
+        <button id="connectBtn">Jungtis</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script>
+    const DEFAULT_SERVER = "https://zumpe-server.onrender.com";
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    const state = {
+      serverUrl: localStorage.getItem("zumpe_server") || DEFAULT_SERVER,
+      room: localStorage.getItem("zumpe_room") || "ZUMPE",
+      nick: localStorage.getItem("zumpe_nick") || "Žvejys",
+      player: { x: 0, z: 0, score: 0 },
+      players: {},
+      holes: [],
+      move: { x: 0, z: 0 },
+      socket: null,
+      live: false,
+      textureCache: null
+    };
+
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const roomLabel = document.getElementById("roomLabel");
+    const scoreText = document.getElementById("scoreText");
+    const toastEl = document.getElementById("toast");
+
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.style.display = "block";
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => { toastEl.style.display = "none"; }, 2600);
+    }
+
+    function disposeIceTexture() {
+      if (state.textureCache && typeof state.textureCache.dispose === "function") {
+        state.textureCache.dispose();
+      }
+      state.textureCache = null;
+    }
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    window.addEventListener("pagehide", disposeIceTexture);
+    resize();
+
+    function getDepthAt(x, z) {
+      const r = Math.hypot(x, z);
+      const pitEast = Math.exp(-Math.pow((x - 4.5) / 3.2, 2) - Math.pow((z + 1.5) / 3.2, 2)) * 2.4;
+      return Math.max(0.5, 3.8 - r * 0.14 + pitEast);
+    }
+
+    function setLive(isLive) {
+      state.live = isLive;
+      statusDot.classList.toggle("live", isLive);
+      statusText.textContent = isLive ? "LIVE" : "Offline";
+      roomLabel.textContent = state.room;
+    }
+
+    function connectSocket() {
+      if (state.socket) state.socket.disconnect();
+      setLive(false);
+      const url = (state.serverUrl || DEFAULT_SERVER).trim().replace(/\/+$/, "");
+      const socket = io(url, { transports: ["websocket", "polling"], timeout: 20000 });
+      state.socket = socket;
+
+      socket.on("connect", () => {
+        setLive(true);
+        socket.emit("room:join", { room: state.room, nick: state.nick, id: socket.id });
+        showToast("Prisijungta prie " + state.room);
+      });
+
+      socket.on("disconnect", () => setLive(false));
+      socket.on("connect_error", () => setLive(false));
+
+      socket.on("holes:init", (holes) => {
+        if (Array.isArray(holes)) state.holes = holes.slice(-60);
+      });
+
+      socket.on("hole:add", (hole) => {
+        if (hole && typeof hole.x === "number" && typeof hole.z === "number") {
+          state.holes.push(hole);
+          if (state.holes.length > 60) state.holes.shift();
+        }
+      });
+
+      socket.on("room:state", (players) => {
+        state.players = players || {};
+      });
+
+      socket.on("catch:notify", (info) => {
+        if (!info) return;
+        showToast(`${info.nick} ištraukė: ${info.fish} (${info.kg} kg, +${info.pts})`);
+      });
+    }
+
+    // Valdymas
+    const keys = new Set();
+    window.addEventListener("keydown", (e) => keys.add(e.key.toLowerCase()));
+    window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+    document.querySelectorAll("[data-move]").forEach((btn) => {
+      const [mx, mz] = btn.dataset.move.split(",").map(Number);
+      const start = (e) => { e.preventDefault(); state.move = { x: mx, z: mz }; };
+      const stop = () => { state.move = { x: 0, z: 0 }; };
+      btn.addEventListener("pointerdown", start);
+      btn.addEventListener("pointerup", stop);
+      btn.addEventListener("pointerleave", stop);
+      btn.addEventListener("pointercancel", stop);
+    });
+
+    document.getElementById("drillBtn").addEventListener("click", () => {
+      const hole = { x: Number(state.player.x.toFixed(2)), z: Number(state.player.z.toFixed(2)) };
+      state.holes.push(hole);
+      if (state.holes.length > 60) state.holes.shift();
+      if (state.socket && state.live) state.socket.emit("hole:add", hole);
+      showToast("Išgręžta eketė!");
+    });
+
+    const FISH = ["Ešerys", "Lydeka", "Pūgžlys", "Kuojis", "Starkis"];
+    document.getElementById("fishBtn").addEventListener("click", () => {
+      const depth = getDepthAt(state.player.x, state.player.z);
+      const fish = FISH[Math.floor(Math.random() * FISH.length)];
+      const kg = Number((0.2 + Math.random() * Math.min(3.5, depth * 0.7)).toFixed(1));
+      const pts = Math.max(10, Math.round(kg * 25));
+      state.player.score += pts;
+      scoreText.textContent = state.player.score;
+      if (state.socket && state.live) {
+        state.socket.emit("catch:add", { room: state.room, nick: state.nick, fish, kg, pts });
+      } else {
+        showToast(`Pagauta: ${fish} (${kg} kg, +${pts})`);
+      }
+    });
+
+    // Modalo logika
+    const modal = document.getElementById("modalBackdrop");
+    const nickInput = document.getElementById("nickInput");
+    const roomInput = document.getElementById("roomInput");
+    const serverInput = document.getElementById("serverInput");
+
+    document.getElementById("roomBtn").addEventListener("click", () => {
+      nickInput.value = state.nick;
+      roomInput.value = state.room;
+      serverInput.value = state.serverUrl;
+      modal.style.display = "flex";
+    });
+    document.getElementById("closeModalBtn").addEventListener("click", () => { modal.style.display = "none"; });
+    document.getElementById("connectBtn").addEventListener("click", () => {
+      state.nick = (nickInput.value || "Žvejys").trim().slice(0, 16);
+      state.room = (roomInput.value || "ZUMPE").trim().toUpperCase().slice(0, 12);
+      state.serverUrl = (serverInput.value || DEFAULT_SERVER).trim();
+      localStorage.setItem("zumpe_nick", state.nick);
+      localStorage.setItem("zumpe_room", state.room);
+      localStorage.setItem("zumpe_server", state.serverUrl);
+      modal.style.display = "none";
+      connectSocket();
+    });
+
+    // Ciklas
+    let lastEmit = 0;
+    function loop(now) {
+      let mx = state.move.x;
+      let mz = state.move.z;
+      if (keys.has("w") || keys.has("arrowup")) mz -= 1;
+      if (keys.has("s") || keys.has("arrowdown")) mz += 1;
+      if (keys.has("a") || keys.has("arrowleft")) mx -= 1;
+      if (keys.has("d") || keys.has("arrowright")) mx += 1;
+
+      if (mx || mz) {
+        const len = Math.hypot(mx, mz);
+        state.player.x = Math.max(-12, Math.min(12, state.player.x + (mx / len) * 0.08));
+        state.player.z = Math.max(-12, Math.min(12, state.player.z + (mz / len) * 0.08));
+      }
+
+      if (state.socket && state.live && now - lastEmit > 160) {
+        lastEmit = now;
+        state.socket.emit("player:update", {
+          room: state.room,
+          nick: state.nick,
+          x: state.player.x,
+          z: state.player.z,
+          score: state.player.score
+        });
+      }
+
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const scale = Math.min(w, h) / 26;
+      const cx = w / 2 - state.player.x * scale;
+      const cy = h / 2 - state.player.z * scale;
+
+      ctx.fillStyle = "#bae6fd";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = "rgba(2, 132, 199, 0.16)";
+      ctx.lineWidth = 1;
+      for (let g = -12; g <= 12; g += 2) {
+        ctx.beginPath();
+        ctx.moveTo(cx + g * scale, cy - 12 * scale);
+        ctx.lineTo(cx + g * scale, cy + 12 * scale);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(cx - 12 * scale, cy + g * scale);
+        ctx.lineTo(cx + 12 * scale, cy + g * scale);
+        ctx.stroke();
+      }
+
+      for (const hole of state.holes) {
+        ctx.fillStyle = "#0f172a";
+        ctx.beginPath();
+        ctx.arc(cx + hole.x * scale, cy + hole.z * scale, Math.max(6, scale * 0.55), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (const [id, p] of Object.entries(state.players)) {
+        if (!state.socket || id === state.socket.id) continue;
+        const px = cx + (p.x || 0) * scale;
+        const py = cy + (p.z || 0) * scale;
+        ctx.fillStyle = "#f59e0b";
+        ctx.beginPath();
+        ctx.arc(px, py, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#0f172a";
+        ctx.font = "600 12px system-ui";
+        ctx.textAlign = "center";
+        ctx.fillText(p.nick || "Žvejys", px, py - 14);
+      }
+
+      const myX = cx + state.player.x * scale;
+      const myY = cy + state.player.z * scale;
+      ctx.fillStyle = "#0284c7";
+      ctx.beginPath();
+      ctx.arc(myX, myY, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "700 12px system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText(state.nick, myX, myY - 15);
+
+      requestAnimationFrame(loop);
+    }
+
+    connectSocket();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
